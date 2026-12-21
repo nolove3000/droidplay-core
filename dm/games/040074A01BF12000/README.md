@@ -10,6 +10,14 @@ A Switch 2 game: update v458752 over the base game, SDK 20.5.19 built for the Sw
 - Peak reported footprint was 5,575 MiB. Loads and area changes had frame-time p99 spikes of 50–166 ms.
 - Coverage is limited to this device, build and short session. Longer play, current main and other iOS devices remain unvalidated.
 
+## Android on XRING O3
+
+On the Xiaomi M367FC with the stock Arm Mali driver, v458752 showed a purple checkerboard across the mining tunnel with the original NDSR dispatch. [`android_defaults.txt`](android_defaults.txt) lists the 16 linear-output variants identified by nup2android. The Vulkan backend uses the bilinear approach from Swap2-Native when one of those keys is bound with linear `B10G11R11` input and output on Arm. The tested `14a8aaf3e0a9edbd` dispatch scaled 960×540 to 1920×1080. Starting the game and continuing into the tunnel confirmed the purple checkerboard was gone.
+
+The tunnel's white spots came from non-finite scene values that spread in the bloom passes. The Vulkan backend now excludes the written mip from the sampling views of the environment cube's two downsample shaders ([mip-chain feedback](../../../docs/reference/rendering.md#mip-chain-pass-sampling-the-level-it-renders)). The movement crash came from a [one-layer 2D placeholder bound in a cube-array slot](../../../docs/reference/rendering.md#a-cube-slot-bound-to-a-non-cube-image). The replay now binds a zero cube-array view for that slot and can continue through the movement and punch tutorial.
+
+The driver still reports a rejected terrain pipeline for `f9c807930abd1234` / `7551b531372e364c`: Mali does not expose storage writes in the geometry stage used by `5d537f7630ec3671`. Full-game coverage on Android remains open.
+
 ## What it needs
 
 | Setting | Where | Why |
@@ -90,6 +98,7 @@ Each step below stopped the boot before its fix:
 - [The device's prewarm list unread without a seed list](../../../docs/reference/shaders.md#the-devices-prewarm-list-unread-without-a-seed-list): compile stalls every session until the device list was read.
 - [Global memory at an address loaded from memory](../../../docs/reference/shaders.md#global-memory-at-an-address-loaded-from-memory): the terrain's indirect draw records, reset by a gsys vertex shader's stores through loaded pointers, and the host's learned write set for such stores.
 - [Mip-chain pass sampling the level it renders](../../../docs/reference/rendering.md#mip-chain-pass-sampling-the-level-it-renders): the environment cube's NaN texels.
+- [A cube slot bound to a non-cube image](../../../docs/reference/rendering.md#a-cube-slot-bound-to-a-non-cube-image) caused a Vulkan driver crash during the mining tunnel tutorial on XRING O3.
 - [Geometry dependency checks skip read-only pairs](../../../docs/reference/shaders.md#geometry-dependency-checks-skip-read-only-pairs): runs of 56 geometry draws, checked pairwise, took 8 % of the submitting thread.
 - [CPU reads after a drain wait only for later writes](../../../docs/reference/rendering.md#cpu-reads-after-a-drain-wait-only-for-later-writes): the level opening drained the GPU for each geometry draw of an indirect-count multi-draw, a hitch of 1.3 s.
 - [Mesh geometry groups sized to the vertex output](../../../docs/reference/shaders.md#mesh-geometry-groups-sized-to-the-vertex-output): 388-byte vertices, over Metal's mesh limit at 32 triangles a group.

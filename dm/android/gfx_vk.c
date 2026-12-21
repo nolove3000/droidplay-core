@@ -1526,7 +1526,7 @@ typedef struct {
     uint64_t mem_bytes, last_present, last_w; uint8_t gpu_w, filled, pool_read, evict;   // eviction (gfx_vk_evict.inc): its memory's size, the presents of its last lookup and its last write by the GPU, written by the GPU since it was made, filled from its storage, read through the texture pool by ID, chosen
     uint8_t taken;   // an uncompressed 2D texture taken from its storage at its first use (storage_first_use): the GPU's first write into it makes it a GPU texture (vt_get_w)
     uint32_t mem_type;   // v->mem's memory type (gfx_vk_spare.inc: a freed image's memory kept as a spare)
-    VkImageUsageFlags usage; int ext_store;   // its usage; ext_store: STORAGE for views of another format only (EXTENDED_USAGE, vt_storage_up), so each view takes the usage its format has (view_get)
+    VkImageUsageFlags usage; VkImageCreateFlags create_flags; int ext_store;   // ext_store: STORAGE for views of another format only (EXTENDED_USAGE, vt_storage_up)
     uint8_t rbx;   // NVN RGBA4 / RGB5 / RGB5A1 / RGB565: the image holds the Vulkan format's order and guest bytes are exchanged where they cross (rb16.h: red's bit, 4 for RGBA4); 0: as they are
     uint8_t ds_copied;   // a depth image a copy wrote since its last render pass (copy_t2t; gfx_vk_dscopy.inc copied_depth_pass)
     uint8_t sparse; uint64_t vgen, vseen;   // uploaded through its sparse pool's page table (sparse_tex), and the mapping generations of that upload and of the last look
@@ -1688,6 +1688,7 @@ static vtex *vt_create(const tex_t *t) {
     if (v->samples > 1) ic.mipLevels = 1;
     if (v->fixed_fmt && mut) ic.pNext = &fli;
     if (vkCreateImage(g_vk.dev, &ic, NULL, &v->img) != VK_SUCCESS) { RED_ONCE(15, "vkCreateImage %ux%ux%u ×%u levels %u format %d failed", v->w, v->h, v->d, v->layers, v->levels, f); free(v); return NULL; }
+    v->create_flags = ic.flags;
     VkMemoryRequirements mr; vkGetImageMemoryRequirements(g_vk.dev, v->img, &mr);
     if ((u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && v->aspect == VK_IMAGE_ASPECT_COLOR_BIT && !conv && v->w >= 256 && v->h >= 256 && v->levels == 1 && v->layers == 1 && v->d == 1 && v->samples == 1) {
         // a compressed target needs room for its metadata beside the texels: the size says whether the driver kept UBWC (above)
@@ -1770,7 +1771,7 @@ static int vt_storage_up(vtex *v) {
     vkb_frame_forget(v->serial);
     views_drop(v->img); dead_add(3, (uint64_t)v->img); vt_mem_drop(v);
     v->vm.iv = VK_NULL_HANDLE;   // (its views went with the old image: views_drop)
-    v->img = img; v->mem = mem; v->mem_type = mty; v->usage = u; v->ext_store = ext; v->mutable_ = 1; v->fixed_fmt = 0; g_vt_gen++; im_in(v, msz);
+    v->img = img; v->mem = mem; v->mem_type = mty; v->usage = u; v->create_flags = cf; v->ext_store = ext; v->mutable_ = 1; v->fixed_fmt = 0; g_vt_gen++; im_in(v, msz);
     if (g_st_up++ < 8) LOG("[vk] texture ser=%llu %ux%u format %d bound to an image slot without storage use: made again with it%s (%llu so far)", (unsigned long long)v->serial, v->w, v->h, f,
                            ext ? (f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ? ", stored through an R32_UINT view, RGB9E5 packed by the shader" : ", stored through its UNORM twin") : "", (unsigned long long)g_st_up);
     return 1;

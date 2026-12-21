@@ -155,7 +155,7 @@ typedef struct {
     uint8_t pool;   // reads the texture pool by ID: its modules read the pool set (gfx_vk_pool.inc), which its pipelines' layouts take at POOL_SET
     uint8_t gm;   // binds the raw pool table (a storage buffer under DMSH_GMEM_MAP_CB_SLOT): 1, 2 with the stores' write log too (gfx_vk_gmem.inc)
     uint64_t e5[2]; void *cpe5[2];   // compute: sets of storage image bindings bound to E5B9G9R9 textures, and its pipeline for each with those packed (cpipe_e5, spv_e5.h)
-    uint8_t upsq;   // a compute shader DM_VK_UPSCALER_SQUARE_CS lists: its dispatches are replaced (gfx_vk_upsq.inc)
+    uint8_t upsq;   // which NDSR substitution its dispatches can use (gfx_vk_upsq.inc)
     uint8_t cdim;   // a compute shader that may read its group counts from its c0 bank (spv_cdim.h): an indirect dispatch on the GPU's arguments copies them there first (vk_dispatch)
     const spv_bmap *bmap;   // its set's binding numbers compacted (spv_bind.h): NULL when none is at SPV_BIND_FROM or past it; its modules and its layout take it
     struct memu_t *memu;   // a task or mesh shader's compute form, on a GPU without VK_EXT_mesh_shader (gfx_vk_meshemu.inc: its facts, pipeline and pass-through vertex shader)
@@ -1341,9 +1341,19 @@ static VkImageView view_get_(const vtex *v, VkImageViewType type, uint32_t level
     if (!nlevels || level + nlevels > v->levels) nlevels = v->levels - level;
     if (layer >= v->layers) layer = 0;
     if (!nlayers || layer + nlayers > v->layers) nlayers = v->layers - layer;
-    if (type == VK_IMAGE_VIEW_TYPE_CUBE && (nlayers < 6 || !(v->layers % 6 == 0))) type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    if (type == VK_IMAGE_VIEW_TYPE_CUBE) nlayers = 6;
-    if (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) nlayers -= nlayers % 6;
+    if (type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+        // As in nup2android's vk_tex_view_as: let the binding supply a zero cube of the right type when the game gives the slot a placeholder.
+        if (!(v->create_flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) || nlayers < 6 ||
+            (type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY && (!g_vk_feat.imageCubeArray || nlayers % 6))) {
+            static int noted;
+            if (noted < 4) {
+                ++noted;
+                LOG("[vk] cube binding fallback: image %ux%u, layers %u+%u, flags %#x, expected view type %u", v->w, v->h, layer, nlayers, v->create_flags, type);
+            }
+            return VK_NULL_HANDLE;
+        }
+        if (type == VK_IMAGE_VIEW_TYPE_CUBE) nlayers = 6;
+    }
     if ((type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_1D) && nlayers > 1) nlayers = 1;
     if (v->type == VK_IMAGE_TYPE_3D) type = VK_IMAGE_VIEW_TYPE_3D;
     else if (type == VK_IMAGE_VIEW_TYPE_3D) type = VK_IMAGE_VIEW_TYPE_2D;
@@ -3383,8 +3393,27 @@ static void c0m_note(c0m_t *m, int nst, uint32_t base_inst, size_t n, VkBuffer b
     m->seq = C ? C->seq : 0; m->base = c_bases[nst]; m->binst = base_inst; m->n = n; m->b = b; m->off = off;
     for (int r = 0; r < 16; r++) { m->sb[r][0] = D.ssbo[nst][r].addr; m->sb[r][1] = D.ssbo[nst][r].size; }
 }
+// Like Metal's fb_prepare, keep the rendered mip outside the sampled view for shaders known to read the preceding mip.
+static uint32_t downsample_view_levels(const vtex *v, uint32_t base, uint32_t count) {
+    if (base >= v->levels) return count;
+    uint32_t available = v->levels - base;
+    uint32_t levels = count && count < available ? count : available;
+    uint32_t limit = levels;
+    for (uint32_t i = 0; i < P.key.ncolor; ++i) {
+        uint32_t dst = P.clv[i];
+        if (P.cv[i] == v && dst >= base && dst - base < limit) limit = dst - base;
+    }
+    if (!limit || limit == levels) return count;
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        LOG("[vk] cube downsample: excluding mip %u from the sampled view of the attachment", base + limit);
+    }
+    return limit;
+}
 static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, const prog_t *pr, int prog_stage, uint32_t base_inst, uint64_t dseq) {
     g_alias_key = s->key;
+    int cube_downsample = !g_vdisp && s->stage == SH_PS && (!strcmp(s->key, "d1a506c1a94ffdfa") || !strcmp(s->key, "89dfaeb53f85920a"));  // Bananza's environment cube
     int bcs = s->stage == SH_CS && bc_on(); if (bcs) { g_bc_dn = 0; g_bc_desc[0] = 0; }   // the bindings text of a dispatch's breadcrumb (gfx_vk_bc.inc)
     int nst = nvn_stage_of(s->stage);
     VkDescriptorSet set = VK_NULL_HANDLE; *pset = VK_NULL_HANDLE;   // the writes name their set once it is known (below)
@@ -3558,13 +3587,20 @@ static int stage_set(vshader *s, int tf, VkDescriptorSet *pset, uint32_t *dyn, c
                     uint8_t swz[4]; int has_swz = rg->t.set_swz || (vv && vv->set_swizzle);
                     if (has_swz) { uint16_t sz = vv && vv->set_swizzle ? (uint16_t)(vv->swz[0] | vv->swz[1] << 3 | vv->swz[2] << 6 | vv->swz[3] << 9) : rg->t.swz; for (int q = 0; q < 4; q++) swz[q] = (sz >> (3 * q)) & 7; }
                     g_view_fmt = view_format(v, vv);
-                    iv = view_get(v, vt, vv && vv->set_levels ? vv->base_level : 0, vv && vv->set_levels ? vv->nlevels : 0, vv && vv->set_layers ? vv->min_layer : 0,
+                    uint32_t base = vv && vv->set_levels ? vv->base_level : 0, levels = vv && vv->set_levels ? vv->nlevels : 0;
+                    if (cube_downsample) levels = downsample_view_levels(v, base, levels);
+                    iv = view_get(v, vt, base, levels, vv && vv->set_layers ? vv->min_layer : 0,
                                   vv && vv->set_layers ? vv->nlayers : 0, tex_aspect(v, rg, vv, s), has_swz ? swz : NULL);
                     g_view_fmt = VK_FORMAT_UNDEFINED;
                     if (s->upsq && !g_upsq_src) { g_upsq_src = v; g_upsq_src_iv = iv; } }   // a listed upscaler's input (gfx_vk_upsq.inc)
             }
             if (!iv) iv = ms ? dummy_ms((t->type & 0x400) != 0) : dummy_view(vt);
-            if (!iv) { g_bind_bad = 1; RED_ONCE(113, "no stand-in for an unbound multisample slot on this GPU: skipped"); iv = dummy_view(vt); }
+            if (!iv) {
+                RED_ONCE(113, "no compatible stand-in for an unbound sampled image on this GPU (view type %u): draw skipped", vt);
+                pthread_mutex_unlock(&g_reg_mu);
+                if (own) { free(ii); free(bvs); }
+                return 0;
+            }
             const samp_par *sp = sid > 0 && sid < g_nsreg && g_sreg_ok[sid] ? &g_sreg[sid] : NULL;
             if (dump_on() && e < 4) { const vtex *dv = tid > 0 && tid < g_ntreg && g_treg[tid].ok ? nvn_hm_get(&g_tex, &g_treg[tid].t.serial) : NULL; if (dv) dump_note_tex(dv->serial);
                 LOG("[dump]   %s binding %d[%d] type %#x tid %d sid %d -> %s s%llu %ux%ux%u layers %u levels %u vk%d pkg %d image %#llx", s->key, t->binding, e, t->type, tid, sid, dv ? "tex" : "none",

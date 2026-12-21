@@ -13,7 +13,8 @@
 //   which a blit converts into the output. The network's input holds square-root encoded colour and its output linear colour, so the square is the decode; only an
 //   E5B9G9R9 input is that encoding (a B10G11R11 one is linear, as BananaNative found), so that input and a B10G11R11 output is the one pair replaced. A listed key with
 //   another runs the network with a red line.
-// DM_VK_UPSCALER_SQUARE=0 or DM_VK_UPSCALER_SQUARE_CS=0 (env.txt): every network runs, as the game made it
+// Swap2-Native's vka_ndsr.c also handles linear input. On Arm drivers, a key in DM_VK_UPSCALER_LINEAR_CS opts a B10G11R11-to-B10G11R11 dispatch into
+// bilinear scaling with no decode. The image formats alone do not establish the output colour contract. DM_VK_UPSCALER_LINEAR_CS=0 disables this list.
 static const uint32_t k_upsq_cs[] =
 #include "shaders/upscale_square.comp.inc"
 ;
@@ -21,24 +22,29 @@ static VkShaderModule g_upsq_m; static VkDescriptorSetLayout g_upsq_dsl; static 
 static struct { VkImage img; VkDeviceMemory mem; VkImageView iv; uint32_t w, h; } g_upsq_tmp;   // the RGBA16F intermediate, kept while the output's size stays
 static uint64_t g_upsq_n;   // dispatches replaced
 static int upsq_off(void) { const char *a = getenv("DM_VK_UPSCALER_SQUARE"), *b = getenv("DM_VK_UPSCALER_SQUARE_CS"); return (a && !strcmp(a, "0")) || (b && !strcmp(b, "0")); }
-static int upsq_listed(const char *key) {   // whether DM_VK_UPSCALER_SQUARE_CS lists the compute shader key (16 hex digits)
-    static char l[1024]; static int init;
-    if (!init) { init = 1; const char *e = getenv("DM_VK_UPSCALER_SQUARE_CS"); snprintf(l, sizeof l, "%s", e && strcmp(e, "0") ? e : "");
-        if (l[0]) LOG("[vk] upscaler networks replaced by a bilinear scale and a signed square: %s (DM_VK_UPSCALER_SQUARE_CS)", l); }
-    for (const char *p = l; *p; ) { if (!strncmp(p, key, 16) && (p[16] == ',' || !p[16])) return 1; p = strchr(p, ','); if (!p) break; p++; }
+static int upsq_listed(const char *list, const char *key) {
+    for (const char *p = list; p && *p; ) {
+        if (!strncmp(p, key, 16) && (p[16] == ',' || !p[16])) return 1;
+        p = strchr(p, ',');
+        if (p) p++;
+    }
     return 0;
 }
-// 1: a listed key; 2: the network's interface with DM_VK_UPSCALER_SQUARE=1 (the dispatch still checks its formats and sizes: upsq_run); 0: neither, or switched off
+enum { UPSQ_LISTED_SQUARE = 1, UPSQ_INTERFACE_SQUARE, UPSQ_LISTED_LINEAR };
 static int upsq_match(const vshader *s) {
+    if (s->stage != SH_CS) return 0;
     static int mode = -1;
-    if (mode < 0) { const char *e = getenv("DM_VK_UPSCALER_SQUARE"); mode = upsq_off() ? 0 : e && *e == '1';
-        if (upsq_off()) LOG("[vk] DM_VK_UPSCALER_SQUARE=0: a game's upscaler network runs as it is");
-        else if (mode) LOG("[vk] DM_VK_UPSCALER_SQUARE=1: an upscaler network of the NDSR interface, square-root E5B9G9R9 colour in, is replaced by a bilinear scale and a signed square"); }
-    if (s->stage != SH_CS || upsq_off()) return 0;
-    if (upsq_listed(s->key)) return 1;
+    if (mode < 0) {
+        const char *e = getenv("DM_VK_UPSCALER_SQUARE"); mode = !upsq_off() && e && *e == '1';
+        if (upsq_off()) LOG("[vk] square-root upscaler replacement is disabled");
+        else if (mode) LOG("[vk] DM_VK_UPSCALER_SQUARE=1: an upscaler network of the NDSR interface, square-root E5B9G9R9 colour in, is replaced by a bilinear scale and a signed square");
+    }
+    if (g_vk.props.vendorID == 0x13b5u && upsq_listed(getenv("DM_VK_UPSCALER_LINEAR_CS"), s->key)) return UPSQ_LISTED_LINEAR;
+    if (upsq_off()) return 0;
+    if (upsq_listed(getenv("DM_VK_UPSCALER_SQUARE_CS"), s->key)) return UPSQ_LISTED_SQUARE;
     if (!mode) return 0;
     return s->nsb == 1 && !(s->sb[0].flags & 1) && s->ntx == 1 && s->tx[0].type == 3 && s->tx[0].array <= 1 && !s->tx[0].separate
-        && s->nim == 1 && s->im[0].type == 3 && s->im[0].array <= 1 && s->im[0].flags == 7 ? 2 : 0;   // images' flags 7: loaded and stored, no atomics
+        && s->nim == 1 && s->im[0].type == 3 && s->im[0].array <= 1 && s->im[0].flags == 7 ? UPSQ_INTERFACE_SQUARE : 0;
 }
 static int upsq_init(void) {   // the shader, sampler, layouts and pipeline, once; 0 when they cannot be made (the network then runs)
     static int failed; if (g_upsq_p) return 1; if (failed) return 0;
@@ -47,7 +53,7 @@ static int upsq_init(void) {   // the shader, sampler, layouts and pipeline, onc
                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
     VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
     VkDescriptorSetLayoutCreateInfo dl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
-    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 3 * sizeof(uint32_t)};
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
     int ok = vkCreateShaderModule(g_vk.dev, &mc, NULL, &g_upsq_m) == VK_SUCCESS && vkCreateSampler(g_vk.dev, &sc, NULL, &g_upsq_smp) == VK_SUCCESS
           && vkCreateDescriptorSetLayout(g_vk.dev, &dl, NULL, &g_upsq_dsl) == VK_SUCCESS;
@@ -100,8 +106,11 @@ static VkDescriptorSet upsq_set(VkImageView src) {   // one of the current chunk
 static int upsq_run(const vshader *sh) {
     vtex *s = g_upsq_src, *d = g_upsq_dst; VkImageView siv = g_upsq_src_iv;
     if (!s || !d || !siv || s == d || s->conv || d->conv || s->samples > 1 || d->samples > 1 || d->type != VK_IMAGE_TYPE_2D || d->aspect != VK_IMAGE_ASPECT_COLOR_BIT || d->w < s->w || d->h < s->h) return 0;
-    if (s->fmt != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 || d->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || (d->w == s->w && d->h == s->h)) {   // not the NDSR networks' square-root input, or no upscale
-        if (sh->upsq == 1) RED_ONCE(128, "upscaler replacement: input format %d and output format %d are not the pair it decodes (E5B9G9R9 square-root colour in, B10G11R11 out): the network runs", s->fmt, d->fmt);
+    int linear = sh->upsq == UPSQ_LISTED_LINEAR;
+    VkFormat input = linear ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_E5B9G9R9_UFLOAT_PACK32;
+    if (s->fmt != input || d->fmt != VK_FORMAT_B10G11R11_UFLOAT_PACK32 || (!linear && d->w == s->w && d->h == s->h)) {
+        if (sh->upsq != UPSQ_INTERFACE_SQUARE) RED_ONCE(128, "upscaler replacement for %s: input format %d, output format %d, expected %d -> %d: the network runs",
+            sh->key, s->fmt, d->fmt, input, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
         return 0; }
     VkFormatProperties ip, op, tp; vkGetPhysicalDeviceFormatProperties(g_vk.pd, s->fmt, &ip); vkGetPhysicalDeviceFormatProperties(g_vk.pd, d->fmt, &op);
     vkGetPhysicalDeviceFormatProperties(g_vk.pd, VK_FORMAT_R16G16B16A16_SFLOAT, &tp);
@@ -110,7 +119,7 @@ static int upsq_run(const vshader *sh) {
         RED_ONCE(129, "upscaler replacement: the GPU cannot filter format %d, blit to format %d or store and blit RGBA16F: the network runs", s->fmt, d->fmt); return 0; }
     if (!upsq_init() || !upsq_tmp(d->w, d->h)) return 0;
     VkDescriptorSet set = upsq_set(siv); VkCommandBuffer c = cb(); if (!set || !c) return 0;
-    uint32_t pc[2] = {d->w, d->h};
+    uint32_t pc[3] = {d->w, d->h, !linear};
     cb_barrier();
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, g_upsq_p);
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, g_upsq_pl, 0, 1, &set, 0, NULL);
@@ -121,7 +130,7 @@ static int upsq_run(const vshader *sh) {
     vkCmdBlitImage(c, g_upsq_tmp.img, VK_IMAGE_LAYOUT_GENERAL, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
     cb_barrier(); bf_reset();   // the next draw or dispatch binds its own state again (a compute pipeline and push constants through another layout)
     crumb('c', "upscale_square", "", (d->w + 7) / 8, (d->h + 7) / 8);
-    if (g_upsq_n++ < 4) LOG("[vk] upscaler network %s replaced (%s): s%llu %ux%u (vk%d) scaled to s%llu %ux%u (vk%d) by a bilinear filter and a signed square", sh->key,
-                            sh->upsq == 1 ? "listed" : "by its interface", (unsigned long long)s->serial, s->w, s->h, s->fmt, (unsigned long long)d->serial, d->w, d->h, d->fmt);
+    if (g_upsq_n++ < 4) LOG("[vk] upscaler network %s replaced: s%llu %ux%u (vk%d) scaled to s%llu %ux%u (vk%d) by a bilinear filter (%s input)", sh->key,
+                            (unsigned long long)s->serial, s->w, s->h, s->fmt, (unsigned long long)d->serial, d->w, d->h, d->fmt, linear ? "linear" : "square-root encoded");
     return 1;
 }

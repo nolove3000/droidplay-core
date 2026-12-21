@@ -1,0 +1,2 @@
+# v458752: only the NDSR variants that return linear colour. The Arm Vulkan path checks the image formats before substituting a bilinear scale.
+DM_VK_UPSCALER_LINEAR_CS=c56db3d5a0f1b5af,7629d857a0a93833,75e2ecd80c1e9fb8,5e0110401b4a3d8f,7a8dcb28fa38987d,3b716012fcd10575,5c5876712b1ebd78,9e5597e2fcfc3c2f,06946f57dd8833c3,a9fed0568668bf97,7ae23d53ffb1c2ff,14a8aaf3e0a9edbd,1a4c427f99c58569,f8a6a2e42fe156a6,f585ba048398f697,f13b72178b0d5e9f

@@ -651,6 +651,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** a mip-chain pass renders level n while its fragment shader samples level n − 1 through a view that covers the whole chain (explicit level, linear mip filter). On NVIDIA that reads level n − 1 only. On Metal the fetch can also touch level n, at weight 0 but still fetched, and an attached level read through a texture holds no defined data on Apple's GPUs; 0 × NaN is NaN. The same-pass feedback rule ([above](#same-pass-feedback-read-through-a-snapshot)) left such passes as they were.
 - **Fix:** `fb_prepare` in `nvn_mtl.m`, for every game: when the sampled view's levels include the attachment's level and start below it, the draw samples a view of the same texture limited to the levels below the attachment (same base, so the shader's level numbers keep their meaning). A pass rendering the view's base level while sampling higher ones, and layer passes, are still left as they are.
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#rendering): its environment cube (128×128, 8 levels, R11G11B10F, levels 1–7 drawn by `d1a506c1a94ffdfa` and `89dfaeb53f85920a`) got NaN texels; copied into the sources of the prefiltered cube (`62dc9b15931e0290`) and fed back through reflections and the cube capture every frame, they reached 59,592 NaN pixels of the first gameplay frame's scene (0 with the fix).
+- **Vulkan:** `downsample_view_levels` excludes the rendered mip for these two environment cube shaders while preserving the view's base level. On [XRING O3](../../dm/games/040074A01BF12000/README.md#android-on-xring-o3), the mining tunnel's bloom magnified isolated non-finite scene pixels into bright spots. The spots disappeared after narrowing the cube's source views.
+
+### A cube slot bound to a non-cube image
+
+- **Symptom:** Android only: the NVN replay thread crashes inside the Vulkan driver while creating an image view during a draw.
+- **Cause:** a shader's cube-array slot receives a one-layer 2D placeholder. The view code rounded the layer count down to zero and passed it to `vkCreateImageView` even though the image was created without the cube-compatible flag.
+- **Fix:** `view_get_` checks the actual image creation flags and that the selected range covers whole cubes for a cube-array view. As in nup2android's `vk_tex_view_as`, the binding supplies the existing zero texture with the required view type when the input cannot supply the cube view.
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#android-on-xring-o3) on the Xiaomi M367FC. Entering the mining tunnel's movement tutorial used a 4×4 one-layer placeholder in a cube-array slot.
 
 ### Upsample pass reading the level above the one it renders
 
